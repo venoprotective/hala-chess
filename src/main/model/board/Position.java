@@ -14,6 +14,10 @@ public final class Position {
     public int row() { return row; }
     public int col() { return col; }
 
+    public Position offset(int dRow, int dCol) {
+        return new Position(row + dRow, col + dCol);
+    }
+
     public boolean isInside(int size) {
         return row >= 0 && row < size && col >= 0 && col < size;
     }
@@ -28,4 +32,9 @@ public final class Position {
 
     @Override
     public int hashCode() { return Objects.hash(row, col); }
+
+    @Override
+    public String toString() {
+        return "" + (char) ('a' + col) + (row + 1);
+    }
 }
