@@ -1,4 +1,4 @@
-package main.exception;
+package main.game;
 
 public enum GameStatus {
     IN_PROGRESS,
