@@ -1,5 +1,9 @@
 package main.ui;
 
+import main.bot.Bot;
+import main.bot.BotLevel;
+import main.audio.BackgroundMusic;
+import main.audio.MidiMusic;
 import main.game.Game;
 import main.game.GameStatus;
 import main.model.board.Position;
@@ -7,21 +11,29 @@ import main.model.board.Zone;
 import main.model.move.Move;
 import main.model.piece.Piece;
 import main.model.piece.PieceType;
+import main.persistence.GameJson;
 import main.rules.ZoneCrossingTraverser;
 import main.util.BoardConstants;
 
 import javax.swing.*;
 import javax.swing.border.EmptyBorder;
+import javax.sound.sampled.AudioSystem;
+import javax.sound.sampled.Clip;
+import javax.sound.midi.MidiSystem;
+import javax.sound.midi.Sequencer;
 
 import java.awt.*;
 import java.awt.event.*;
 import java.awt.geom.*;
+import java.io.File;
+import java.io.IOException;
 
 import java.util.HashSet;
 import java.util.List;
 import java.util.Set;
 
 public class ChessUI extends JPanel {
+    private static float scale = 1.0f;
 
     private static final Color BG = new Color(0xFFF3F8);
     private static final Color PANEL = new Color(0xFFFCFE);
@@ -42,6 +54,18 @@ public class ChessUI extends JPanel {
     private static final Color ALERT = new Color(0xB54469);
 
     private Game game = new Game();
+    private final Bot bot = new Bot();
+    private BotLevel botLevel = BotLevel.TWO_PLAYERS;
+    private main.model.piece.Color humanColor = main.model.piece.Color.WHITE;
+    private boolean botThinking;
+    private boolean updatingControls;
+    private Clip music;
+    private Sequencer midiMusic;
+    private File musicFile;
+
+    private List<GameJson.SavedMove> reviewMoves;
+    private int reviewIndex;
+    private GameStatus reviewResult;
 
     private Position selected;
     private Set<Position> legalMoves = Set.of();
@@ -52,6 +76,9 @@ public class ChessUI extends JPanel {
 
     private final JLabel turn =
             label("", 23, Font.BOLD, TEXT);
+
+    private final JLabel mode =
+            label("", 12, Font.BOLD, PINK_INK);
 
     private final JLabel check =
             label("", 12, Font.BOLD, ACCENT);
@@ -84,12 +111,24 @@ public class ChessUI extends JPanel {
     private final JButton flipButton =
             button("Повернуть доску", false);
 
+    private final JComboBox<BotLevel> botLevelSelect =
+            new JComboBox<>(BotLevel.values());
+
+    private final JComboBox<String> colorSelect =
+            new JComboBox<>(new String[]{"Розовые", "Голубые"});
+
+    private final JButton saveButton = button("Сохранить JSON", false);
+    private final JButton loadButton = button("Загрузить JSON", false);
+    private boolean musicEnabled;
+
     public ChessUI() {
 
         super(new BorderLayout(24, 18));
 
         setBackground(BG);
         setBorder(new EmptyBorder(20, 26, 18, 26));
+        styleCombo(botLevelSelect);
+        styleCombo(colorSelect);
 
         JPanel header = new JPanel(new BorderLayout());
         header.setOpaque(false);
@@ -114,7 +153,7 @@ public class ChessUI extends JPanel {
         ));
 
         logoText.add(label(
-                "СТРАТЕГИЯ, НО МИЛЕНЬКО  ·  10 × 10",
+                "СТРАТЕГИЯ ·  10 × 10",
                 11,
                 Font.BOLD,
                 ACCENT
@@ -122,13 +161,6 @@ public class ChessUI extends JPanel {
 
         logo.add(logoText);
         header.add(logo, BorderLayout.WEST);
-
-        JLabel mode = label(
-                "♡  ДУЭЛЬ НА ДВОИХ",
-                12,
-                Font.BOLD,
-                PINK_INK
-        );
 
         JPanel badge = rounded(
                 new Color(0xFFE6F2),
@@ -174,7 +206,7 @@ public class ChessUI extends JPanel {
         );
 
         message.setMaximumSize(
-                new Dimension(Integer.MAX_VALUE, 24)
+                new Dimension(Integer.MAX_VALUE, scaled(24))
         );
 
         message.setBorder(new EmptyBorder(0, 0, 2, 0));
@@ -186,6 +218,10 @@ public class ChessUI extends JPanel {
 
         undoButton.addActionListener(e -> undo());
         flipButton.addActionListener(e -> flipBoard());
+        botLevelSelect.addActionListener(e -> changeBotLevel());
+        colorSelect.addActionListener(e -> changeHumanColor());
+        saveButton.addActionListener(e -> saveGame());
+        loadButton.addActionListener(e -> loadGame());
 
         refresh();
     }
@@ -198,6 +234,11 @@ public class ChessUI extends JPanel {
 
         SwingUtilities.invokeLater(() -> {
 
+            Rectangle screen = GraphicsEnvironment.getLocalGraphicsEnvironment()
+                    .getMaximumWindowBounds();
+            scale = Math.max(1.0f, Math.min(1.45f,
+                    Math.min(screen.width / 1440.0f, screen.height / 900.0f)));
+
             UIManager.put("OptionPane.background", PANEL);
             UIManager.put("Panel.background", PANEL);
             UIManager.put("OptionPane.messageForeground", TEXT);
@@ -207,18 +248,14 @@ public class ChessUI extends JPanel {
             );
 
             frame.setDefaultCloseOperation(JFrame.EXIT_ON_CLOSE);
-            frame.setContentPane(new ChessUI());
+            ChessUI ui = new ChessUI();
+            frame.setJMenuBar(ui.createMenu());
+            frame.setContentPane(ui);
 
-            frame.setMinimumSize(new Dimension(950, 690));
-            frame.setSize(1120, 820);
-
-            Rectangle screen =
-                    GraphicsEnvironment.getLocalGraphicsEnvironment()
-                            .getMaximumWindowBounds();
-
+            frame.setMinimumSize(dim(950, 690));
             frame.setSize(
-                    Math.min(frame.getWidth(), screen.width),
-                    Math.min(frame.getHeight(), screen.height)
+                    Math.min(screen.width - 36, Math.max(1120, Math.round(screen.width * 0.86f))),
+                    Math.min(screen.height - 36, Math.max(820, Math.round(screen.height * 0.88f)))
             );
 
             frame.setLocationRelativeTo(null);
@@ -226,11 +263,115 @@ public class ChessUI extends JPanel {
         });
     }
 
+    private JMenuBar createMenu() {
+        JMenuBar menuBar = new JMenuBar();
+        JMenu gameMenu = new JMenu("Партия");
+        JMenuItem newItem = new JMenuItem("Новая партия");
+        newItem.addActionListener(e -> newGame());
+        JMenuItem saveItem = new JMenuItem("Сохранить в JSON...");
+        saveItem.addActionListener(e -> saveGame());
+        JMenuItem loadItem = new JMenuItem("Загрузить JSON...");
+        loadItem.addActionListener(e -> loadGame());
+        JMenuItem undoItem = new JMenuItem("Отменить ход");
+        undoItem.addActionListener(e -> undo());
+        gameMenu.add(newItem);
+        gameMenu.addSeparator();
+        gameMenu.add(saveItem);
+        gameMenu.add(loadItem);
+        gameMenu.addSeparator();
+        gameMenu.add(undoItem);
+
+        JMenu viewMenu = new JMenu("Вид");
+        JMenuItem flipItem = new JMenuItem("Повернуть доску");
+        flipItem.addActionListener(e -> flipBoard());
+        viewMenu.add(flipItem);
+
+        JMenu musicMenu = new JMenu("Музыка");
+        JMenu builtInMusic = new JMenu("Встроенные мелодии");
+        for (BackgroundMusic.Track track : BackgroundMusic.Track.values()) {
+            JMenuItem trackItem = new JMenuItem(track.title());
+            trackItem.addActionListener(e -> playDefaultMusic(track));
+            builtInMusic.add(trackItem);
+        }
+        JMenuItem neverGonnaGiveYouUp = new JMenuItem("Never Gonna Give You Up (MIDI)");
+        neverGonnaGiveYouUp.addActionListener(e -> playNeverGonnaGiveYouUp());
+        builtInMusic.addSeparator();
+        builtInMusic.add(neverGonnaGiveYouUp);
+        JMenuItem selectMusic = new JMenuItem("Выбрать файл...");
+        selectMusic.addActionListener(e -> chooseMusic());
+        JMenuItem toggleMusic = new JMenuItem("Вкл. / выкл.");
+        toggleMusic.addActionListener(e -> toggleMusic());
+        musicMenu.add(builtInMusic);
+        musicMenu.add(selectMusic);
+        musicMenu.add(toggleMusic);
+
+        JMenu reviewMenu = new JMenu("Анализ");
+        JMenuItem previousMove = new JMenuItem("Предыдущий ход");
+        previousMove.addActionListener(e -> showReviewMove(reviewIndex - 1));
+        JMenuItem nextMove = new JMenuItem("Следующий ход");
+        nextMove.addActionListener(e -> showReviewMove(reviewIndex + 1));
+        JMenuItem closeReview = new JMenuItem("Закрыть просмотр");
+        closeReview.addActionListener(e -> closeReview());
+        reviewMenu.add(previousMove);
+        reviewMenu.add(nextMove);
+        reviewMenu.addSeparator();
+        reviewMenu.add(closeReview);
+
+        menuBar.add(gameMenu);
+        menuBar.add(viewMenu);
+        menuBar.add(musicMenu);
+        menuBar.add(reviewMenu);
+        styleMenuBar(menuBar);
+        return menuBar;
+    }
+
+    private static void styleMenuBar(JMenuBar menuBar) {
+        menuBar.setBackground(PANEL);
+        menuBar.setBorder(BorderFactory.createMatteBorder(0, 0, 1, 0, BORDER));
+        for (Component component : menuBar.getComponents()) {
+            if (component instanceof JMenu menu) {
+                menu.setFont(new Font(Font.SANS_SERIF, Font.BOLD, scaled(13)));
+                menu.setForeground(TEXT);
+                menu.setBorder(new EmptyBorder(7, 11, 7, 11));
+                menu.getPopupMenu().setBorder(BorderFactory.createLineBorder(BORDER));
+                styleMenuItems(menu);
+            }
+        }
+    }
+
+    private static void styleMenuItems(JMenu menu) {
+        for (Component item : menu.getMenuComponents()) {
+            if (item instanceof JMenuItem menuItem) {
+                menuItem.setFont(new Font(Font.SANS_SERIF, Font.PLAIN, scaled(13)));
+                menuItem.setForeground(TEXT);
+                menuItem.setBackground(PANEL);
+                menuItem.setBorder(new EmptyBorder(8, 16, 8, 28));
+                if (menuItem instanceof JMenu nestedMenu) {
+                    nestedMenu.getPopupMenu().setBorder(BorderFactory.createLineBorder(BORDER));
+                    styleMenuItems(nestedMenu);
+                }
+            }
+        }
+    }
+
+    private static void styleCombo(JComboBox<?> combo) {
+        combo.setFont(new Font(Font.SANS_SERIF, Font.BOLD, scaled(13)));
+        combo.setForeground(TEXT);
+        combo.setBackground(new Color(0xFFF8FC));
+        combo.setBorder(BorderFactory.createCompoundBorder(
+                BorderFactory.createLineBorder(BORDER),
+                new EmptyBorder(4, 8, 4, 8)
+        ));
+        combo.setMaximumSize(new Dimension(Integer.MAX_VALUE, scaled(36)));
+        combo.setAlignmentX(LEFT_ALIGNMENT);
+        combo.setCursor(Cursor.getPredefinedCursor(Cursor.HAND_CURSOR));
+    }
+
     private JPanel createSidebar() {
 
         JPanel sidebar = vertical();
 
-        sidebar.setPreferredSize(new Dimension(296, 600));
+        sidebar.setPreferredSize(dim(296, 600));
 
         JPanel status = card();
 
@@ -244,14 +385,14 @@ public class ChessUI extends JPanel {
         status.add(Box.createVerticalStrut(10));
 
         turn.setMaximumSize(
-                new Dimension(Integer.MAX_VALUE, 32)
+                new Dimension(Integer.MAX_VALUE, scaled(32))
         );
 
         status.add(turn);
         status.add(Box.createVerticalStrut(4));
 
         check.setMaximumSize(
-                new Dimension(Integer.MAX_VALUE, 20)
+                new Dimension(Integer.MAX_VALUE, scaled(20))
         );
 
         status.add(check);
@@ -262,7 +403,7 @@ public class ChessUI extends JPanel {
         status.add(playerRow(true, whiteCount));
 
         status.setMaximumSize(
-                new Dimension(Integer.MAX_VALUE, 228)
+                new Dimension(Integer.MAX_VALUE, scaled(228))
         );
 
         sidebar.add(status);
@@ -283,7 +424,7 @@ public class ChessUI extends JPanel {
         historyTitle.setAlignmentX(LEFT_ALIGNMENT);
 
         historyTitle.setMaximumSize(
-                new Dimension(Integer.MAX_VALUE, 22)
+                new Dimension(Integer.MAX_VALUE, scaled(22))
         );
 
         history.add(historyTitle);
@@ -313,7 +454,7 @@ public class ChessUI extends JPanel {
 
         historyContent.setOpaque(false);
         historyContent.setAlignmentX(LEFT_ALIGNMENT);
-        historyContent.setMinimumSize(new Dimension(0, 70));
+        historyContent.setMinimumSize(new Dimension(0, scaled(70)));
 
         historyContent.add(placeholder, "empty");
         historyContent.add(historyScroll, "moves");
@@ -326,7 +467,7 @@ public class ChessUI extends JPanel {
         JPanel actions = card();
 
         actions.add(label(
-                "♡  УПРАВЛЕНИЕ",
+                "♡  ПАРТИЯ И НАСТРОЙКИ",
                 11,
                 Font.BOLD,
                 ACCENT
@@ -340,12 +481,20 @@ public class ChessUI extends JPanel {
 
         actions.add(reset);
         actions.add(Box.createVerticalStrut(8));
+        actions.add(botLevelSelect);
+        actions.add(Box.createVerticalStrut(8));
+        actions.add(colorSelect);
+        actions.add(Box.createVerticalStrut(8));
         actions.add(undoButton);
         actions.add(Box.createVerticalStrut(8));
         actions.add(flipButton);
+        actions.add(Box.createVerticalStrut(8));
+        actions.add(saveButton);
+        actions.add(Box.createVerticalStrut(8));
+        actions.add(loadButton);
 
         actions.setMaximumSize(
-                new Dimension(Integer.MAX_VALUE, 192)
+                new Dimension(Integer.MAX_VALUE, scaled(340))
         );
 
         sidebar.add(actions);
@@ -368,7 +517,7 @@ public class ChessUI extends JPanel {
         row.setAlignmentX(LEFT_ALIGNMENT);
 
         row.setMaximumSize(
-                new Dimension(Integer.MAX_VALUE, 43)
+                new Dimension(Integer.MAX_VALUE, scaled(43))
         );
 
         JPanel info = new JPanel(
@@ -405,6 +554,14 @@ public class ChessUI extends JPanel {
         p.setLayout(new BoxLayout(p, BoxLayout.Y_AXIS));
 
         return p;
+    }
+
+    private static int scaled(int value) {
+        return Math.round(value * scale);
+    }
+
+    private static Dimension dim(int width, int height) {
+        return new Dimension(scaled(width), scaled(height));
     }
 
     private static JPanel card() {
@@ -522,7 +679,7 @@ public class ChessUI extends JPanel {
 
         JLabel l = new JLabel(s);
 
-        l.setFont(new Font(Font.SANS_SERIF, style, size));
+        l.setFont(new Font(Font.SANS_SERIF, style, scaled(size)));
         l.setForeground(color);
         l.setAlignmentX(LEFT_ALIGNMENT);
 
@@ -586,7 +743,7 @@ public class ChessUI extends JPanel {
             }
         };
 
-        b.setFont(new Font(Font.SANS_SERIF, Font.BOLD, 13));
+        b.setFont(new Font(Font.SANS_SERIF, Font.BOLD, scaled(13)));
 
         b.setForeground(
                 primary ? new Color(0x753755) : TEXT
@@ -603,11 +760,11 @@ public class ChessUI extends JPanel {
 
         b.setAlignmentX(LEFT_ALIGNMENT);
 
-        b.setMinimumSize(new Dimension(40, 35));
-        b.setPreferredSize(new Dimension(240, 36));
+        b.setMinimumSize(dim(40, 35));
+        b.setPreferredSize(dim(240, 36));
 
         b.setMaximumSize(
-                new Dimension(Integer.MAX_VALUE, 36)
+                new Dimension(Integer.MAX_VALUE, scaled(36))
         );
 
         return b;
@@ -640,7 +797,9 @@ public class ChessUI extends JPanel {
     private void handleClick(Position pos) {
 
         // После завершения партии ходы запрещены
-        if (game.getStatus() != GameStatus.IN_PROGRESS) {
+        if (reviewMoves != null || botThinking || game.getStatus() != GameStatus.IN_PROGRESS
+                || (botLevel.hasBot()
+                && game.getCurrentPlayer() != humanColor)) {
             return;
         }
 
@@ -657,19 +816,10 @@ public class ChessUI extends JPanel {
             game.makeMove(selected, pos);
 
             clearSelection();
+            scheduleBotMove();
             refresh();
 
-            // Уведомление о победе или ничьей
-            if (game.getStatus() != GameStatus.IN_PROGRESS
-                    && isShowing()) {
-
-                JOptionPane.showMessageDialog(
-                        this,
-                        resultMessage(),
-                        turn.getText(),
-                        JOptionPane.INFORMATION_MESSAGE
-                );
-            }
+            showResultIfFinished();
 
             return;
         }
@@ -707,10 +857,231 @@ public class ChessUI extends JPanel {
             return;
         }
 
-        game = new Game();
+        resetGame();
+    }
 
+    private void changeBotLevel() {
+        if (updatingControls) {
+            return;
+        }
+        botLevel = (BotLevel) botLevelSelect.getSelectedItem();
+        resetGame();
+    }
+
+    private void changeHumanColor() {
+        if (updatingControls) {
+            return;
+        }
+        humanColor = colorSelect.getSelectedIndex() == 0
+                ? main.model.piece.Color.WHITE
+                : main.model.piece.Color.BLACK;
+        resetGame();
+    }
+
+    private void resetGame() {
+        game = new Game();
+        botThinking = false;
+        reviewMoves = null;
+        reviewIndex = 0;
+        reviewResult = null;
         clearSelection();
         refresh();
+        scheduleBotMove();
+        scheduleBotMove();
+    }
+
+    private void saveGame() {
+        JFileChooser chooser = new JFileChooser();
+        chooser.setDialogTitle("Сохранить партию в JSON");
+        if (chooser.showSaveDialog(this) != JFileChooser.APPROVE_OPTION) {
+            return;
+        }
+
+        File file = chooser.getSelectedFile();
+        if (!file.getName().toLowerCase().endsWith(".json")) {
+            file = new File(file.getPath() + ".json");
+        }
+
+        try {
+            List<GameJson.SavedMove> moves = reviewMoves == null
+                    ? toSavedMoves(game.getHistory())
+                    : reviewMoves;
+            GameStatus result = reviewMoves == null ? game.getStatus() : reviewResult;
+            GameJson.save(file, moves, botLevel, humanColor, flipped, result);
+            message.setText("Партия сохранена: " + file.getName());
+        } catch (IOException exception) {
+            showFileError("Не удалось сохранить партию", exception);
+        }
+    }
+
+    private void loadGame() {
+        JFileChooser chooser = new JFileChooser();
+        chooser.setDialogTitle("Загрузить партию из JSON");
+        if (chooser.showOpenDialog(this) != JFileChooser.APPROVE_OPTION) {
+            return;
+        }
+
+        try {
+            GameJson.SavedGame saved = GameJson.load(chooser.getSelectedFile());
+            Game restored = replay(saved.moves()); // Проверяем все ходы до изменения открытой партии.
+            if (restored.getStatus() != saved.result()) {
+                throw new IOException("Результат партии не соответствует истории ходов");
+            }
+
+            updatingControls = true;
+            botLevel = saved.botLevel();
+            humanColor = saved.humanColor();
+            flipped = saved.flipped();
+            botLevelSelect.setSelectedItem(botLevel);
+            colorSelect.setSelectedIndex(humanColor == main.model.piece.Color.WHITE ? 0 : 1);
+            updatingControls = false;
+
+            reviewMoves = List.copyOf(saved.moves());
+            reviewIndex = 0;
+            reviewResult = saved.result();
+            game = new Game();
+            botThinking = false;
+            clearSelection();
+            refresh();
+        } catch (Exception exception) {
+            updatingControls = false;
+            showFileError("Не удалось загрузить партию", exception);
+        }
+    }
+
+    private void showReviewMove(int index) {
+        if (reviewMoves == null || index < 0 || index > reviewMoves.size()) {
+            return;
+        }
+        reviewIndex = index;
+        game = replay(reviewMoves.subList(0, reviewIndex));
+        clearSelection();
+        refresh();
+        scheduleBotMove();
+    }
+
+    private void closeReview() {
+        if (reviewMoves == null) {
+            return;
+        }
+        game = replay(reviewMoves);
+        reviewMoves = null;
+        reviewIndex = 0;
+        reviewResult = null;
+        clearSelection();
+        refresh();
+        scheduleBotMove();
+    }
+
+    private Game replay(List<GameJson.SavedMove> moves) {
+        Game restored = new Game();
+        for (GameJson.SavedMove move : moves) {
+            restored.makeMove(move.from(), move.to());
+        }
+        return restored;
+    }
+
+    private List<GameJson.SavedMove> toSavedMoves(List<Move> moves) {
+        List<GameJson.SavedMove> savedMoves = new java.util.ArrayList<>();
+        for (Move move : moves) {
+            savedMoves.add(new GameJson.SavedMove(move.getFrom(), move.getTo()));
+        }
+        return savedMoves;
+    }
+
+    private void chooseMusic() {
+        JFileChooser chooser = new JFileChooser();
+        chooser.setDialogTitle("Выбрать фоновую музыку (WAV, AU, AIFF)");
+        if (chooser.showOpenDialog(this) != JFileChooser.APPROVE_OPTION) {
+            return;
+        }
+
+        try {
+            closeMusic();
+            musicFile = chooser.getSelectedFile();
+            music = AudioSystem.getClip();
+            music.open(AudioSystem.getAudioInputStream(musicFile));
+            musicEnabled = false;
+            toggleMusic();
+        } catch (Exception exception) {
+            music = null;
+            musicEnabled = false;
+            showFileError("Не удалось открыть аудиофайл", exception);
+        }
+    }
+
+    private void playDefaultMusic(BackgroundMusic.Track track) {
+        try {
+            closeMusic();
+            musicFile = null;
+            music = BackgroundMusic.createTrack(track);
+            musicEnabled = false;
+            toggleMusic();
+            message.setText("Включена мелодия: " + track.title() + " ♫");
+        } catch (Exception exception) {
+            music = null;
+            musicEnabled = false;
+            showFileError("Не удалось включить музыку", exception);
+        }
+    }
+
+    private void playNeverGonnaGiveYouUp() {
+        try {
+            closeMusic();
+            musicFile = null;
+            midiMusic = MidiSystem.getSequencer();
+            midiMusic.open();
+            midiMusic.setSequence(MidiMusic.neverGonnaGiveYouUp());
+            midiMusic.setLoopCount(Sequencer.LOOP_CONTINUOUSLY);
+            musicEnabled = false;
+            toggleMusic();
+            message.setText("Включена MIDI-композиция ♫");
+        } catch (Exception exception) {
+            midiMusic = null;
+            musicEnabled = false;
+            showFileError("Не удалось включить MIDI", exception);
+        }
+    }
+
+    private void toggleMusic() {
+        if (music == null && midiMusic == null) {
+            musicEnabled = false;
+            if (musicFile == null) {
+                chooseMusic();
+            }
+            return;
+        }
+        musicEnabled = !musicEnabled;
+        if (musicEnabled) {
+            if (music != null) {
+                music.loop(Clip.LOOP_CONTINUOUSLY);
+            } else {
+                midiMusic.start();
+            }
+        } else {
+            if (music != null) {
+                music.stop();
+            } else {
+                midiMusic.stop();
+            }
+        }
+    }
+
+    private void closeMusic() {
+        if (music != null) {
+            music.stop();
+            music.close();
+            music = null;
+        }
+        if (midiMusic != null) {
+            midiMusic.stop();
+            midiMusic.close();
+            midiMusic = null;
+        }
+    }
+
+    private void showFileError(String title, Exception exception) {
+        JOptionPane.showMessageDialog(this, exception.getMessage(), title, JOptionPane.ERROR_MESSAGE);
     }
 
     private void undo() {
@@ -721,19 +1092,41 @@ public class ChessUI extends JPanel {
             return;
         }
 
-        Game restored = new Game();
-
-        for (int i = 0; i < history.size() - 1; i++) {
-
-            Move m = history.get(i);
-
-            restored.makeMove(m.getFrom(), m.getTo());
-        }
-
-        game = restored;
+        int movesToUndo = botLevel.hasBot() && history.size() >= 2 ? 2 : 1;
+        game = replay(toSavedMoves(history.subList(0, history.size() - movesToUndo)));
 
         clearSelection();
         refresh();
+        scheduleBotMove();
+    }
+
+    private void scheduleBotMove() {
+        if (!botLevel.hasBot() || game.getStatus() != GameStatus.IN_PROGRESS
+                || reviewMoves != null || game.getCurrentPlayer() == humanColor) {
+            return;
+        }
+        Game botGame = game;
+        botThinking = true;
+        new Timer(350, e -> {
+            ((Timer) e.getSource()).stop();
+            if (game != botGame || !botThinking) {
+                return;
+            }
+            bot.chooseMove(game, botLevel).ifPresent(move ->
+                    game.makeMove(move.from(), move.to()));
+            botThinking = false;
+            clearSelection();
+            refresh();
+            showResultIfFinished();
+        }).start();
+    }
+
+    private void showResultIfFinished() {
+        if (game.getStatus() != GameStatus.IN_PROGRESS && isShowing()) {
+            JOptionPane.showMessageDialog(
+                    this, resultMessage(), turn.getText(), JOptionPane.INFORMATION_MESSAGE
+            );
+        }
     }
 
     private void flipBoard() {
@@ -758,10 +1151,15 @@ public class ChessUI extends JPanel {
         boolean white = game.getCurrentPlayer()
                 == main.model.piece.Color.WHITE;
 
+        mode.setText(botLevel.hasBot()
+                ? "♡  БОТ: " + botLevel.toString().toUpperCase()
+                : "♡  ДУЭЛЬ НА ДВОИХ");
+        colorSelect.setEnabled(botLevel.hasBot());
+
         turn.setText(switch (status) {
 
             case IN_PROGRESS ->
-                    white ? "Ход розовых" : "Ход голубых";
+                    botThinking ? "Бот думает..." : white ? "Ход розовых" : "Ход голубых";
 
             case WHITE_WINS -> "Розовые победили!";
 
@@ -840,9 +1238,13 @@ public class ChessUI extends JPanel {
             );
         }
 
-        undoButton.setEnabled(!history.isEmpty());
+        undoButton.setEnabled(reviewMoves == null && !history.isEmpty());
 
-        if (!playing) {
+        if (reviewMoves != null) {
+
+            message.setText("Просмотр партии: ход " + reviewIndex + " из " + reviewMoves.size());
+
+        } else if (!playing) {
 
             message.setText(
                     "Можно начать новую партию или отменить последний ход"
@@ -863,6 +1265,8 @@ public class ChessUI extends JPanel {
                             + legalMoves.size() + ")")
             );
 
+        } else if (botThinking) {
+            message.setText("Бот выбирает ход...");
         } else {
 
             message.setText(
@@ -1512,9 +1916,9 @@ public class ChessUI extends JPanel {
 
             this.type = type;
             this.white = white;
-            this.size = size;
+            this.size = scaled(size);
 
-            setPreferredSize(new Dimension(size, size));
+            setPreferredSize(new Dimension(this.size, this.size));
         }
 
         @Override

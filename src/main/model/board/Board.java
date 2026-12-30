@@ -60,9 +60,7 @@ public class Board {
         return result;
     }
 
-    public long countPieces(Color color, PieceType type) {
-        return findAllPositions(color, type).size();
-    }
+    public long countPieces(Color color, PieceType type) {return findAllPositions(color, type).size();}
 
     public void print() {
         System.out.println("   a b c d e f g h i j");
