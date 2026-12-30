@@ -3,7 +3,6 @@ package main.ui;
 import main.bot.Bot;
 import main.bot.BotLevel;
 import main.audio.BackgroundMusic;
-import main.audio.MidiMusic;
 import main.game.Game;
 import main.game.GameStatus;
 import main.model.board.Position;
@@ -1031,7 +1030,6 @@ public class ChessUI extends JPanel {
             musicFile = null;
             midiMusic = MidiSystem.getSequencer();
             midiMusic.open();
-            midiMusic.setSequence(MidiMusic.neverGonnaGiveYouUp());
             midiMusic.setLoopCount(Sequencer.LOOP_CONTINUOUSLY);
             musicEnabled = false;
             toggleMusic();
